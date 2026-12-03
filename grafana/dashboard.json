@@ -1,0 +1,127 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "Rows Written Rate by Table & Operation",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (database, table, operation) (rate(go_pq_cdc_clickhouse_rows_written_total[1m]))",
+          "legendFormat": "{{database}}.{{table}} ({{operation}})"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "title": "End-to-End Replication Lag (p50 / p95 / p99)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, table) (rate(go_pq_cdc_clickhouse_end_to_end_lag_seconds_bucket[5m])))",
+          "legendFormat": "p50 {{table}}"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, table) (rate(go_pq_cdc_clickhouse_end_to_end_lag_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{table}}"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, table) (rate(go_pq_cdc_clickhouse_end_to_end_lag_seconds_bucket[5m])))",
+          "legendFormat": "p99 {{table}}"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 3,
+      "title": "ClickHouse Batch Flush Duration (p95)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, database, table) (rate(go_pq_cdc_clickhouse_flush_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{database}}.{{table}}"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 4,
+      "title": "Batch Size Distribution (p50 Rows/Batch)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, database, table) (rate(go_pq_cdc_clickhouse_batch_rows_bucket[5m])))",
+          "legendFormat": "p50 {{database}}.{{table}}"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
+      "id": 5,
+      "title": "Buffered Bytes & In-Flight Batches",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "go_pq_cdc_clickhouse_buffered_bytes",
+          "legendFormat": "buffered_bytes"
+        },
+        {
+          "expr": "go_pq_cdc_clickhouse_inflight_batches",
+          "legendFormat": "inflight_batches"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
+      "id": 6,
+      "title": "Ack Watermark Lag (Events) & PG Slot Lag (Bytes)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "go_pq_cdc_clickhouse_ack_watermark_lag_events",
+          "legendFormat": "ack_watermark_lag_events"
+        },
+        {
+          "expr": "go_pq_cdc_replication_slot_lag_bytes",
+          "legendFormat": "pg_slot_lag_bytes"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 16 },
+      "id": 7,
+      "title": "Retries, Permanent Errors & DLQ Rows",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (table, error_code) (rate(go_pq_cdc_clickhouse_retries_total[5m]))",
+          "legendFormat": "retry {{table}} ({{error_code}})"
+        },
+        {
+          "expr": "sum by (table, reason) (rate(go_pq_cdc_clickhouse_permanent_errors_total[5m]))",
+          "legendFormat": "perm_err {{table}} ({{reason}})"
+        },
+        {
+          "expr": "sum by (table) (rate(go_pq_cdc_clickhouse_dlq_rows_total[5m]))",
+          "legendFormat": "dlq {{table}}"
+        }
+      ]
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["postgresql", "clickhouse", "cdc", "go-pq-cdc"],
+  "templating": { "list": [] },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "go-pq-cdc-clickhouse",
+  "uid": "go-pq-cdc-clickhouse-v1"
+}

@@ -1,0 +1,48 @@
+cdc:
+  host: "127.0.0.1"
+  port: 5432
+  username: "postgres"
+  password: "postgres_password"
+  database: "app_db"
+  statusUpdateInterval: 10s
+  publication:
+    name: "clickhouse_snapshot_pub"
+    createIfNotExists: true
+    operations: ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]
+    tables:
+      - schema: "public"
+        name: "users"
+        replicaIdentity: "FULL"
+  slot:
+    name: "clickhouse_snapshot_slot"
+    createIfNotExists: true
+    protoVersion: 2
+    slotActivityCheckerInterval: 3000
+  snapshot:
+    enabled: true
+    mode: "initial"
+    chunkSize: 20000
+    claimTimeout: 60s
+    heartbeatInterval: 5s
+  metric:
+    port: 8081
+  logger:
+    level: "INFO"
+
+clickhouse:
+  addresses:
+    - "127.0.0.1:9000"
+  protocol: "native"
+  database: "analytics"
+  username: "default"
+  password: ""
+  compression: "lz4"
+  syncMode: "replacing"
+  batch:
+    sizeLimit: 50000
+    snapshotSizeLimit: 100000
+    byteSizeLimit: "32mb"
+    tickerDuration: 2s
+  tableMapping:
+    public.users:
+      table: "users"

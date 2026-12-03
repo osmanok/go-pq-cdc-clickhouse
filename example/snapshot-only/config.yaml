@@ -1,0 +1,38 @@
+cdc:
+  host: "127.0.0.1"
+  port: 5432
+  username: "cdc_user"
+  password: "${PG_PASSWORD}"
+  database: "app_db"
+  snapshot:
+    enabled: true
+    mode: "snapshot_only"
+    id: "export_users_v1"
+    chunkSize: 50000
+    claimTimeout: 60s
+    heartbeatInterval: 5s
+    tables:
+      - schema: "public"
+        name: "users"
+        replicaIdentity: "DEFAULT"
+  metric:
+    port: 8081
+  logger:
+    level: "INFO"
+
+clickhouse:
+  addresses:
+    - "127.0.0.1:9000"
+  protocol: "native"
+  database: "analytics"
+  username: "default"
+  password: "${CH_PASSWORD}"
+  compression: "lz4"
+  syncMode: "replacing"
+  batch:
+    snapshotSizeLimit: 100000
+    byteSizeLimit: "64mb"
+    tickerDuration: 5s
+  tableMapping:
+    public.users:
+      table: "users"

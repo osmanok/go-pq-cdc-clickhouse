@@ -1,0 +1,45 @@
+cdc:
+  host: "127.0.0.1"
+  port: 5432
+  username: "cdc_user"
+  password: "${PG_PASSWORD}"
+  database: "app_db"
+  statusUpdateInterval: 10s
+  publication:
+    name: "clickhouse_cdc_pub"
+    createIfNotExists: true
+    operations: ["INSERT", "UPDATE", "DELETE", "TRUNCATE"]
+    tables:
+      - schema: "public"
+        name: "users"
+        replicaIdentity: "FULL"
+  slot:
+    name: "clickhouse_cdc_slot"
+    createIfNotExists: true
+    protoVersion: 2
+    slotActivityCheckerInterval: 3000
+  snapshot:
+    enabled: false
+  metric:
+    port: 8081
+  logger:
+    level: "INFO"
+
+clickhouse:
+  addresses:
+    - "127.0.0.1:9000"
+  protocol: "native"
+  database: "analytics"
+  username: "default"
+  password: "${CH_PASSWORD}"
+  compression: "lz4"
+  syncMode: "replacing"
+  toastPolicy: "error"
+  truncatePolicy: "ignore"
+  batch:
+    sizeLimit: 50000
+    byteSizeLimit: "32mb"
+    tickerDuration: 2s
+  tableMapping:
+    public.users:
+      table: "users"

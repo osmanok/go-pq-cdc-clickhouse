@@ -1,0 +1,33 @@
+groups:
+  - name: go-pq-cdc-clickhouse
+    rules:
+      - alert: ClickHouseFlushTooSmall
+        expr: |
+          histogram_quantile(0.50, sum by (le, database, table) (rate(go_pq_cdc_clickhouse_batch_rows_bucket[5m]))) < 500
+          and sum by (database, table) (rate(go_pq_cdc_clickhouse_batches_flushed_total{status="ok"}[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Small ClickHouse flush batches on {{ $labels.database }}.{{ $labels.table }}"
+          description: "Median batch size is below 500 rows while flushing >1 batch/sec, risking TooManyParts errors. Increase batch.tickerDuration or batch.sizeLimit."
+
+      - alert: ClickHouseWatermarkStalled
+        expr: |
+          go_pq_cdc_clickhouse_ack_watermark_lag_events > 0
+          and delta(go_pq_cdc_replication_slot_lag_bytes[5m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ClickHouse CDC LSN ack watermark stalled"
+          description: "Unacknowledged events are stuck behind an unflushed batch while PostgreSQL WAL slot lag continues growing."
+
+      - alert: ClickHousePermanentErrors
+        expr: increase(go_pq_cdc_clickhouse_permanent_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Permanent CDC errors on {{ $labels.database }}.{{ $labels.table }}"
+          description: "Non-retryable schema, type, or TOAST errors ({{ $labels.reason }}) occurred in the last 5 minutes."

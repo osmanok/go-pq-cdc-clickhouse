@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          # Latest 1.25 patch: go.mod's "go 1.25.0" is only the minimum.
+          go-version: "1.25.x"
+          check-latest: true
+      - uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+      - name: Lint integration suite
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+          working-directory: integration_test
+          args: --build-tags=integration
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          # Latest 1.25 patch: go.mod's "go 1.25.0" is only the minimum.
+          go-version: "1.25.x"
+          check-latest: true
+      - name: Run unit tests with race detector
+        run: go test -race -count=1 ./...
+      - name: Build all packages
+        run: go build ./...
