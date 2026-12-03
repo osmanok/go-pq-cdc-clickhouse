@@ -16,13 +16,14 @@ jobs:
           # Latest 1.25 patch: go.mod's "go 1.25.0" is only the minimum.
           go-version: "1.25.x"
           check-latest: true
+      # Pinned: a new linter release must not break CI unannounced. Bump it deliberately.
       - uses: golangci/golangci-lint-action@v7
         with:
-          version: latest
+          version: v2.15.0
       - name: Lint integration suite
         uses: golangci/golangci-lint-action@v7
         with:
-          version: latest
+          version: v2.15.0
           working-directory: integration_test
           args: --build-tags=integration
 

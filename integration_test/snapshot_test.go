@@ -67,8 +67,12 @@ func TestSnapshotAndLiveCDCHandoff(t *testing.T) {
 		go func() { chErr <- c.Start(ctx) }()
 		return c, chErr, func() {
 			_ = c.Close()
+			// Only wait for Start to return; its error is not under test here.
 			select {
-			case <-chErr:
+			case startErr := <-chErr:
+				if startErr != nil {
+					t.Logf("connector Start returned during cleanup: %v", startErr)
+				}
 			case <-time.After(10 * time.Second):
 			}
 		}

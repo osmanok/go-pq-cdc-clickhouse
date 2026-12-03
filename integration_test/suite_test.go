@@ -258,8 +258,12 @@ func startConnectorAsync(
 
 	cleanup := func() {
 		_ = conn.Close()
+		// Wait for Start to return; tests that care about its error read errCh themselves.
 		select {
-		case <-errCh:
+		case startErr := <-errCh:
+			if startErr != nil {
+				t.Logf("connector Start returned during cleanup: %v", startErr)
+			}
 		case <-time.After(10 * time.Second):
 		}
 	}

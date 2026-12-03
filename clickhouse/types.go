@@ -189,7 +189,7 @@ func isNilValue(val any) bool {
 	}
 	rv := reflect.ValueOf(val)
 	switch rv.Kind() {
-	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice:
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice:
 		return rv.IsNil()
 	}
 	return false
@@ -902,7 +902,7 @@ func convertArray(val any, elemType string, isDelete bool, nullPolicy config.Nul
 		}
 
 		cv := reflect.ValueOf(converted)
-		if elemNullable && targetElemGoType.Kind() == reflect.Ptr && cv.Kind() != reflect.Ptr {
+		if elemNullable && targetElemGoType.Kind() == reflect.Pointer && cv.Kind() != reflect.Pointer {
 			ptr := reflect.New(targetElemGoType.Elem())
 			if cv.Type().AssignableTo(targetElemGoType.Elem()) {
 				ptr.Elem().Set(cv)
