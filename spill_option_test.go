@@ -47,7 +47,6 @@ func spillTestConfig(enabled bool) config.Config {
 			Database:  "analytics",
 			Spill: config.SpillConfig{
 				Enabled:  enabled,
-				Type:     config.SpillTypeSQS,
 				QueueURL: "https://sqs.eu-west-1.amazonaws.com/123456789012/cdc-spill",
 			},
 		},
