@@ -18,6 +18,14 @@ type Breaker struct {
 	open         bool
 	opened       chan struct{} // closed while the circuit is open
 	onChange     func(open bool)
+	successes    uint64
+}
+
+// Successes counts successful ClickHouse writes and successful probes.
+func (b *Breaker) Successes() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.successes
 }
 
 // NewBreaker creates a closed Breaker. onChange, if set, is called with the
@@ -48,6 +56,7 @@ func (b *Breaker) Failure() {
 func (b *Breaker) Success() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.successes++
 	if !b.open {
 		b.failingSince = time.Time{}
 	}
@@ -76,6 +85,7 @@ func (b *Breaker) Probe(ctx context.Context, ping func(context.Context) error) {
 	defer b.mu.Unlock()
 	if b.open {
 		b.open = false
+		b.successes++
 		b.failingSince = time.Time{}
 		b.opened = make(chan struct{})
 		b.notify()

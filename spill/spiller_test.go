@@ -26,6 +26,8 @@ type memQueue struct {
 	receiveErr error
 	depthErr   error
 	deleted    []string
+
+	receiveCalls int
 }
 
 func newMemQueue() *memQueue {
@@ -50,6 +52,7 @@ func (q *memQueue) Send(_ context.Context, msgs []OutMessage) error {
 func (q *memQueue) Receive(ctx context.Context, max int, _, _ time.Duration) ([]InMessage, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.receiveCalls++
 	if q.receiveErr != nil {
 		return nil, q.receiveErr
 	}

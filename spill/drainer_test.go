@@ -155,6 +155,9 @@ func TestDrainer_FailedWriteKeepsTheMessage(t *testing.T) {
 	}, 2*time.Second, time.Millisecond)
 	assert.Equal(t, 1, h.q.size(), "not deleted: it comes back after the visibility timeout")
 
+	// After a retryable failure the drainer waits for ClickHouse to take a
+	// write (see TestDrainer_PausesAfterARetryableFailureUntilASuccess).
+	h.b.Success()
 	h.q.release()
 	require.Eventually(t, func() bool {
 		return testutil.ToFloat64(h.m.SpillErrorsTotal.WithLabelValues("drain_write")) == 2
@@ -219,4 +222,59 @@ func TestDrainer_Idle(t *testing.T) {
 	h.q.depthErr = errors.New("access denied")
 	_, err = h.d.Idle(ctx)
 	assert.Error(t, err, "an unknown queue state is not idle")
+}
+
+func (q *memQueue) receives() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.receiveCalls
+}
+
+// Every receive counts toward the queue's maxReceiveCount. After a retryable
+// write failure the drainer must stop receiving until ClickHouse has taken a
+// write again, or healthy messages end in the DLQ during an outage.
+func TestDrainer_PausesAfterARetryableFailureUntilASuccess(t *testing.T) {
+	h := newDrainHarness(t)
+	h.w.errs = []error{io.EOF}
+	h.spill(t, testBatch(testAction(1, "a")), testBatch(testAction(2, "b")))
+	h.d.cfg.Concurrency = 1
+	h.start()
+	defer h.shutdown(t)
+
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(h.m.SpillErrorsTotal.WithLabelValues("drain_write")) == 1
+	}, 2*time.Second, time.Millisecond)
+	h.q.release()
+	settled := h.q.receives()
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, settled, h.q.receives(), "no receives while ClickHouse has not taken a write")
+	assert.Equal(t, 2, h.q.size())
+
+	h.b.Success() // a live write succeeded
+	require.Eventually(t, func() bool { return h.q.size() == 0 }, 2*time.Second, time.Millisecond)
+}
+
+func TestDrainer_PermanentFailureDoesNotPause(t *testing.T) {
+	h := newDrainHarness(t)
+	h.w.errs = []error{errors.New("Code: 53. type mismatch")}
+	h.spill(t, testBatch(testAction(1, "a")), testBatch(testAction(2, "b")))
+	h.d.cfg.Concurrency = 1
+	h.start()
+	defer h.shutdown(t)
+
+	require.Eventually(t, func() bool { return len(h.w.written()) == 1 }, 2*time.Second, time.Millisecond,
+		"the next message is drained; the bad one is left for the redrive")
+}
+
+func TestBreaker_SuccessesCount(t *testing.T) {
+	b, clock, _ := newTestBreaker(time.Second)
+	n := b.Successes()
+	b.Success()
+	assert.Equal(t, n+1, b.Successes())
+
+	b.Failure()
+	clock.Advance(time.Second)
+	b.Failure()
+	b.Probe(context.Background(), func(context.Context) error { return nil })
+	assert.Equal(t, n+2, b.Successes(), "a successful probe counts")
 }

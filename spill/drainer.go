@@ -2,6 +2,7 @@ package spill
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -38,6 +39,23 @@ type Drainer struct {
 	inFlight   atomic.Int64
 	idle       time.Duration // pause while the circuit is open or after an error
 	depthEvery time.Duration
+	// After a retryable write failure the drainer stops receiving until the
+	// breaker counts a success beyond pausedAt: every receive counts toward
+	// maxReceiveCount, and an outage must not push healthy messages to the DLQ.
+	paused   atomic.Bool
+	pausedAt atomic.Uint64
+}
+
+// blocked reports whether the drainer must not receive now.
+func (d *Drainer) blocked() bool {
+	if d.cfg.Breaker.IsOpen() {
+		return true
+	}
+	if d.paused.Load() && d.cfg.Breaker.Successes() <= d.pausedAt.Load() {
+		return true
+	}
+	d.paused.Store(false)
+	return false
 }
 
 // NewDrainer creates a Drainer.
@@ -77,7 +95,7 @@ func (d *Drainer) pause(ctx context.Context) {
 
 func (d *Drainer) work(ctx context.Context) {
 	for ctx.Err() == nil {
-		if d.cfg.Breaker.IsOpen() {
+		if d.blocked() {
 			d.pause(ctx)
 			continue
 		}
@@ -91,6 +109,9 @@ func (d *Drainer) work(ctx context.Context) {
 			continue
 		}
 		for _, m := range msgs {
+			if d.blocked() {
+				break // the rest come back after the visibility timeout
+			}
 			d.handle(ctx, m)
 		}
 	}
@@ -113,6 +134,10 @@ func (d *Drainer) handle(ctx context.Context, m InMessage) {
 	_, err = d.cfg.Writer.WriteBatch(wctx, b)
 	cancel()
 	if err != nil {
+		if errors.Is(err, writer.ErrCircuitOpen) || writer.IsRetryable(ctx, err) {
+			d.pausedAt.Store(d.cfg.Breaker.Successes())
+			d.paused.Store(true)
+		}
 		// Only the error code: ClickHouse error texts can quote values.
 		d.cfg.Metrics.IncSpillError("drain_write")
 		d.warn("spill message write failed; it will be received again", "messageId", m.MessageID,
