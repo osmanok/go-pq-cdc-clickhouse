@@ -26,11 +26,17 @@ type Metrics struct {
 	PKUpdatesSplitTotal   *prometheus.CounterVec
 	ToastEventsTotal      *prometheus.CounterVec
 	SnapshotRowsDropped   *prometheus.CounterVec
+
+	SpillCircuitOpen         prometheus.Gauge
+	SpilledRowsTotal         *prometheus.CounterVec
+	DrainedRowsTotal         *prometheus.CounterVec
+	SpillErrorsTotal         *prometheus.CounterVec
+	SpillQueueApproxMessages prometheus.Gauge
 }
 
 // New initializes all ClickHouse CDC sink Prometheus collectors.
 func New() *Metrics {
-	return &Metrics{
+	m := &Metrics{
 		RowsWrittenTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Name:      "rows_written_total",
@@ -130,6 +136,8 @@ func New() *Metrics {
 			Help:      "Snapshot rows discarded after a fatal sink error. Non-zero means the snapshot must be re-run.",
 		}, []string{"schema", "table"}),
 	}
+	newSpillMetrics(m)
+	return m
 }
 
 // Collectors returns all Prometheus collectors for registration via SetMetricCollectors.
@@ -154,6 +162,11 @@ func (m *Metrics) Collectors() []prometheus.Collector {
 		m.PKUpdatesSplitTotal,
 		m.ToastEventsTotal,
 		m.SnapshotRowsDropped,
+		m.SpillCircuitOpen,
+		m.SpilledRowsTotal,
+		m.DrainedRowsTotal,
+		m.SpillErrorsTotal,
+		m.SpillQueueApproxMessages,
 	}
 }
 
