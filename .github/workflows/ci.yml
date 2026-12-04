@@ -20,6 +20,11 @@ jobs:
       - uses: golangci/golangci-lint-action@v7
         with:
           version: v2.15.0
+      - name: Lint SQS spill module
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.15.0
+          working-directory: spill/sqs
       - name: Lint integration suite
         uses: golangci/golangci-lint-action@v7
         with:
@@ -37,6 +42,9 @@ jobs:
           go-version: "1.25.x"
           check-latest: true
       - name: Run unit tests with race detector
+        run: go test -race -count=1 ./...
+      - name: Run SQS spill module tests
+        working-directory: spill/sqs
         run: go test -race -count=1 ./...
       - name: Build all packages
         run: go build ./...
