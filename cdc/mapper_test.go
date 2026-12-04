@@ -69,7 +69,8 @@ func TestDefaultMapper_ReplacingLifecycleAndPKUpdateSplit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, actions)
 
-	// PK update splits into tombstone + upsert with same LSN
+	// PK update splits into a tombstone at LSN-1 and an upsert at LSN, so the
+	// upsert wins whatever order the two are written in.
 	actions, err = mapper(&Message{
 		Operation: OperationUpdate,
 		Schema:    "public",
@@ -83,7 +84,7 @@ func TestDefaultMapper_ReplacingLifecycleAndPKUpdateSplit(t *testing.T) {
 	require.Len(t, actions, 2)
 	assert.True(t, actions[0].IsDelete)
 	assert.True(t, actions[0].IsDelete)
-	assert.Equal(t, uint64(555), actions[0].Version)
+	assert.Equal(t, uint64(554), actions[0].Version)
 	assert.Equal(t, int64(1), actions[0].Values["id"])
 
 	assert.False(t, actions[1].IsDelete)
@@ -206,4 +207,30 @@ func TestDefaultMapper_AppendOnlyAndTruncate(t *testing.T) {
 	assert.Equal(t, clickhouse.ActionTruncate, actions[0].Type)
 	assert.Equal(t, "analytics", actions[0].Database)
 	assert.Equal(t, "orders_changelog", actions[0].Table)
+}
+
+// With REPLICA IDENTITY FULL, pgoutput flags every column as a key column,
+// so any UPDATE looks like a key change and is split into a tombstone and an
+// upsert for the same key. Replayed from the spill queue in any order, the
+// upsert must still win: the tombstone's version must be lower.
+func TestDefaultMapper_ReplicaIdentityFullUpdateIsOrderIndependent(t *testing.T) {
+	cfg := testCHConfig()
+	cfg.TableMapping = map[string]config.TableRuleConfig{"public.users": {Table: "users"}}
+	mapper := DefaultMapper(&cfg, logger.NewSlog(0))
+
+	rel := &format.Relation{OID: 100, Namespace: "public", Name: "users", ReplicaID: 'f',
+		Columns: []tuple.RelationColumn{{Name: "id", Flags: 1}, {Name: "name", Flags: 1}}}
+	actions, err := mapper(&Message{
+		Operation: OperationUpdate, Schema: "public", Table: "users", LSN: pq.LSN(9000), Relation: rel,
+		OldData: map[string]any{"id": int64(9), "name": "old"},
+		NewData: map[string]any{"id": int64(9), "name": "new"},
+	})
+	require.NoError(t, err)
+	require.Len(t, actions, 2)
+	tombstone, upsert := actions[0], actions[1]
+	require.True(t, tombstone.IsDelete)
+	require.False(t, upsert.IsDelete)
+	assert.Equal(t, uint64(9000), upsert.Version, "_version stays the event LSN")
+	assert.Less(t, tombstone.Version, upsert.Version)
+	assert.Greater(t, tombstone.Version, uint64(0))
 }
