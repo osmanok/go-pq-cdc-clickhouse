@@ -56,6 +56,9 @@ func (c *SchemaCache) GetByTable(schema, table string) (*format.Relation, bool) 
 	return rel, ok
 }
 
+// ReplicaIdentityFull is format.Relation.ReplicaID for REPLICA IDENTITY FULL.
+const ReplicaIdentityFull = 'f'
+
 // PrimaryKeys returns the column names flagged as key columns (Flags & 1 == 1)
 // in the cached relation for schema.table.
 func PrimaryKeys(rel *format.Relation) []string {

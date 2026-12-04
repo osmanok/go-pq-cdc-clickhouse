@@ -100,10 +100,15 @@ func mapReplacing(rule config.ResolvedTableRule, event *Message, log logger.Logg
 
 		version := uint64(event.LSN)
 		if pkChanged(rule, event) {
-			// The old sorting key gets a tombstone, the new one an upsert.
+			// The old sorting key gets a tombstone, the new one an upsert. The
+			// tombstone is one version lower, so the upsert wins in any write
+			// order (a spilled batch is replayed unordered). With REPLICA
+			// IDENTITY FULL every column is flagged as a key, so the two keys
+			// can be equal. LSN-1 is still above every earlier version of the
+			// old key: distinct WAL records are more than one byte apart.
 			m.IncPKUpdateSplit(rule.Database, rule.Table)
 			return []clickhouse.Action{
-				replacingRow(rule, event, event.OldData, version, true),
+				replacingRow(rule, event, event.OldData, version-1, true),
 				replacingRow(rule, event, event.NewData, version, false),
 			}, nil
 		}
@@ -238,8 +243,14 @@ func pkChanged(rule config.ResolvedTableRule, event *Message) bool {
 		return false
 	}
 
+	// The configured key, else the looked-up key, else the relation's key
+	// flags. Under REPLICA IDENTITY FULL the flags mark every column, so
+	// they would make every UPDATE look like a key change.
 	pks := rule.PrimaryKey
 	if len(pks) == 0 {
+		pks = event.PrimaryKey
+	}
+	if len(pks) == 0 && (event.Relation == nil || event.Relation.ReplicaID != ReplicaIdentityFull) {
 		pks = PrimaryKeys(event.Relation)
 	}
 	if len(pks) == 0 {

@@ -451,3 +451,63 @@ func TestConnectorListener_SnapshotRowAfterFatalIsCounted(t *testing.T) {
 	assert.Empty(t, fw.batches)
 	assert.InDelta(t, 1, testutil.ToFloat64(c.metrics.SnapshotRowsDropped.WithLabelValues("public", "users")), 0)
 }
+
+// Under REPLICA IDENTITY FULL the relation flags every column as a key, so
+// the connector looks up the real primary key (pg_index) once per Relation
+// message and the mapper splits only on a real key change.
+func TestConnectorListener_ReplicaIdentityFullLooksUpThePrimaryKey(t *testing.T) {
+	run := func(t *testing.T, rule config.TableRuleConfig, replicaID uint8, lookupErr error) (*connector, *fakeWriter, []string) {
+		t.Helper()
+		c, fw := newTestConnector(t, config.ClickHouseConfig{
+			TableMapping: map[string]config.TableRuleConfig{"public.users": rule},
+			Batch:        config.BatchConfig{SizeLimit: 100, TickerDuration: time.Hour},
+		})
+		var lookups []string
+		c.pkLookup = func(_ context.Context, schema, table string) ([]string, error) {
+			lookups = append(lookups, schema+"."+table)
+			return []string{"id"}, lookupErr
+		}
+		rel := &format.Relation{OID: 10, Namespace: "public", Name: "users", ReplicaID: replicaID,
+			Columns: []tuple.RelationColumn{{Name: "id", Flags: 1}, {Name: "status", Flags: 1}}}
+		c.listener(&replication.ListenerContext{Context: context.Background(), Message: rel, Ack: func() error { return nil }})
+		c.listener(&replication.ListenerContext{
+			Context: context.Background(),
+			Message: &format.Update{OID: 10, TableNamespace: "public", TableName: "users", LSN: 20,
+				OldDecoded: map[string]any{"id": int64(1), "status": "draft"},
+				NewDecoded: map[string]any{"id": int64(1), "status": "paid"}},
+			Ack: func() error { return nil },
+		})
+		if !c.hasFatal.Load() {
+			require.NoError(t, c.batchManager.FlushAll(context.Background()))
+		}
+		return c, fw, lookups
+	}
+	rows := func(fw *fakeWriter) int {
+		n := 0
+		for _, b := range fw.batches {
+			n += len(b.Actions)
+		}
+		return n
+	}
+
+	t.Run("FULL: one lookup, a non-key UPDATE is one row", func(t *testing.T) {
+		_, fw, lookups := run(t, config.TableRuleConfig{Table: "users"}, 'f', nil)
+		assert.Equal(t, []string{"public.users"}, lookups)
+		assert.Equal(t, 1, rows(fw))
+	})
+	t.Run("DEFAULT identity: no lookup, flags are the key", func(t *testing.T) {
+		_, fw, lookups := run(t, config.TableRuleConfig{Table: "users"}, 'd', nil)
+		assert.Empty(t, lookups)
+		assert.Equal(t, 2, rows(fw), "here the flags say status is part of the key")
+	})
+	t.Run("configured primaryKey: no lookup", func(t *testing.T) {
+		_, fw, lookups := run(t, config.TableRuleConfig{Table: "users", PrimaryKey: []string{"id"}}, 'f', nil)
+		assert.Empty(t, lookups)
+		assert.Equal(t, 1, rows(fw))
+	})
+	t.Run("lookup failure is a mapping error", func(t *testing.T) {
+		c, _, _ := run(t, config.TableRuleConfig{Table: "users"}, 'f', errors.New("connection refused"))
+		require.True(t, c.hasFatal.Load())
+		assert.Contains(t, c.getFatalError().Error(), "primary key")
+	})
+}

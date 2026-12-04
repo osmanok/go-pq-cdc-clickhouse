@@ -20,6 +20,7 @@ import (
 	"github.com/osmanok/go-pq-cdc-clickhouse/clickhouse/writer"
 	"github.com/osmanok/go-pq-cdc-clickhouse/config"
 	"github.com/osmanok/go-pq-cdc-clickhouse/metric"
+	"github.com/osmanok/go-pq-cdc-clickhouse/spill"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -62,6 +63,97 @@ type connector struct {
 
 	snapshotDropOnce sync.Once
 	closeOnce        sync.Once
+
+	// Spill: nil when disabled. spillIdle reports whether the circuit is
+	// closed and the queue is empty.
+	spillBreaker *spill.Breaker
+	spillDrainer *spill.Drainer
+	spillIdle    func(context.Context) (bool, error)
+
+	// pkLookup reads a table's primary key (pg_index); pkByOID caches it for
+	// REPLICA IDENTITY FULL relations without a configured primaryKey.
+	pkLookup func(ctx context.Context, schema, table string) ([]string, error)
+	pkMu     sync.Mutex
+	pkByOID  map[uint32][]string
+}
+
+// refreshPrimaryKey looks up the real primary key of a REPLICA IDENTITY FULL
+// relation, whose flags mark every column as a key. It runs once per
+// Relation message, which PostgreSQL sends before a table's first change
+// and after a schema change.
+func (c *connector) refreshPrimaryKey(ctx context.Context, rel *format.Relation) error {
+	c.pkMu.Lock()
+	delete(c.pkByOID, rel.OID)
+	c.pkMu.Unlock()
+	if rel.ReplicaID != chcdc.ReplicaIdentityFull || c.pkLookup == nil {
+		return nil
+	}
+	if rule, ok := c.cfg.ClickHouse.ResolveTableRule(rel.Namespace, rel.Name); !ok || len(rule.PrimaryKey) > 0 {
+		return nil
+	}
+	pks, err := c.pkLookup(ctx, rel.Namespace, rel.Name)
+	if err != nil {
+		return fmt.Errorf("look up primary key of %s.%s: %w", rel.Namespace, rel.Name, err)
+	}
+	c.pkMu.Lock()
+	if c.pkByOID == nil {
+		c.pkByOID = map[uint32][]string{}
+	}
+	c.pkByOID[rel.OID] = pks
+	c.pkMu.Unlock()
+	return nil
+}
+
+func (c *connector) primaryKey(oid uint32) []string {
+	c.pkMu.Lock()
+	defer c.pkMu.Unlock()
+	return c.pkByOID[oid]
+}
+
+// lookupPrimaryKey reads a table's primary-key columns from pg_index.
+func lookupPrimaryKey(dsn string) func(ctx context.Context, schema, table string) ([]string, error) {
+	return func(ctx context.Context, schema, table string) ([]string, error) {
+		info, err := clickhouse.IntrospectPGTable(ctx, dsn, schema, table)
+		if err != nil {
+			return nil, err
+		}
+		var pks []string
+		for _, col := range info.Columns {
+			if col.IsPrimaryKey {
+				pks = append(pks, col.Name)
+			}
+		}
+		return pks, nil
+	}
+}
+
+// ErrTruncateWhileSpilling stops the connector when a TRUNCATE arrives while
+// the spill circuit is open or the queue still holds messages: a TRUNCATE is
+// not versioned, so rows replayed from the queue after it would reappear.
+var ErrTruncateWhileSpilling = errors.New("TRUNCATE received while spilling (circuit open or spill queue not empty); " +
+	"rows replayed after it would reappear. Restart once ClickHouse is back and the queue has drained; " +
+	"the TRUNCATE was not acknowledged and is received again")
+
+var (
+	// ErrSpillQueueRequired is returned when clickhouse.spill.enabled is true
+	// and no queue was passed with WithSpillQueue.
+	ErrSpillQueueRequired = errors.New("clickhouse.spill.enabled requires a queue passed with WithSpillQueue; spill is library-only and not supported by the CLI")
+	// ErrSpillNotEnabled is returned when a queue was passed with
+	// WithSpillQueue but clickhouse.spill.enabled is false.
+	ErrSpillNotEnabled = errors.New("a spill queue was passed with WithSpillQueue but clickhouse.spill.enabled is false")
+)
+
+// checkSpillOption refuses a spill configuration and queue option that
+// disagree, so spill is never silently on or silently off.
+func checkSpillOption(cfg config.SpillConfig, q spill.Queue) error {
+	switch {
+	case cfg.Enabled && q == nil:
+		return ErrSpillQueueRequired
+	case !cfg.Enabled && q != nil:
+		return ErrSpillNotEnabled
+	default:
+		return nil
+	}
 }
 
 // NewConnectorWithConfigFile reads a YAML or JSON configuration file and creates a Connector.
@@ -86,6 +178,9 @@ func NewConnector(ctx context.Context, cfg config.Config, mapper chcdc.Mapper, o
 		if fn != nil {
 			fn(&opt)
 		}
+	}
+	if err := checkSpillOption(cfg.ClickHouse.Spill, opt.spillQueue); err != nil {
+		return nil, err
 	}
 
 	log := opt.logger
@@ -140,6 +235,7 @@ func NewConnector(ctx context.Context, cfg config.Config, mapper chcdc.Mapper, o
 		logger:          log,
 		fatalCh:         make(chan struct{}),
 		runCtx:          ctx,
+		pkLookup:        lookupPrimaryKey(cfg.CDC.DSN()),
 	}
 
 	// One writer for both protocols: the client already speaks native or HTTP.
@@ -176,6 +272,15 @@ func NewConnector(ctx context.Context, cfg config.Config, mapper chcdc.Mapper, o
 		conn.batchManager.SetDLQ(dlq, cfg.ClickHouse.Retry.OnPermanentError)
 	}
 
+	if opt.spillQueue != nil {
+		if err := conn.enableSpill(opt.spillQueue, w); err != nil {
+			if ownsClient {
+				_ = client.Close()
+			}
+			return nil, err
+		}
+	}
+
 	cdcConn, err := cdc.NewConnector(ctx, cfg.CDC, conn.listener)
 	if err != nil {
 		if ownsClient {
@@ -189,6 +294,39 @@ func NewConnector(ctx context.Context, cfg config.Config, mapper chcdc.Mapper, o
 	return conn, nil
 }
 
+// enableSpill wires the spill circuit, spiller and drainer around w.
+func (c *connector) enableSpill(q spill.Queue, w *writer.NativeWriter) error {
+	s := c.cfg.ClickHouse.Spill
+	codec, err := spill.NewCodec(spill.CodecConfig{
+		SlotName:        c.cfg.CDC.Slot.Name,
+		MaxMessageBytes: s.MaxMessageBytes,
+		TargetAllowed:   c.cfg.ClickHouse.SpillTargetAllowed,
+	})
+	if err != nil {
+		return err
+	}
+	c.spillBreaker = spill.NewBreaker(s.After, time.Now, func(open bool) {
+		c.metrics.SetSpillCircuitOpen(open)
+		if open {
+			c.logger.Warn("spill circuit opened: ClickHouse writes failing; batches now go to the spill queue", "after", s.After.String())
+		} else {
+			c.logger.Info("spill circuit closed: ClickHouse is reachable; draining the spill queue")
+		}
+	})
+	c.spillDrainer = spill.NewDrainer(spill.DrainerConfig{
+		Codec: codec, Queue: q, Writer: w, Breaker: c.spillBreaker, Metrics: c.metrics, Log: c.logger,
+		Concurrency: s.Drain.Concurrency,
+		Wait:        time.Duration(s.Drain.WaitTimeSeconds) * time.Second,
+		Visibility:  s.VisibilityTimeout,
+	})
+	// A frozen ClickHouse makes a write hang rather than fail; bounding each
+	// attempt by readTimeout turns that hang into a failure the circuit sees.
+	w.SetRetryGate(c.spillBreaker, c.cfg.ClickHouse.ReadTimeout)
+	c.batchManager.SetSpill(spill.NewSpiller(codec, q, c.spillBreaker, c.metrics, c.logger))
+	c.spillIdle = c.spillDrainer.Idle
+	return nil
+}
+
 // Start runs the CDC connector (snapshot and/or replication stream) until ctx is cancelled,
 // snapshot_only finishes, Close is called, or a fatal error occurs.
 func (c *connector) Start(ctx context.Context) error {
@@ -200,6 +338,12 @@ func (c *connector) Start(ctx context.Context) error {
 	defer cancel()
 
 	c.batchManager.StartTicker(runCtx)
+
+	var spillWG sync.WaitGroup
+	if c.spillBreaker != nil {
+		spillWG.Go(func() { c.spillBreaker.RunProbe(runCtx, c.cfg.ClickHouse.Spill.ProbeInterval, c.client.Ping) })
+		spillWG.Go(func() { c.spillDrainer.Run(runCtx) })
+	}
 
 	stopWatcher := make(chan struct{})
 	watcherDone := make(chan struct{})
@@ -222,6 +366,8 @@ func (c *connector) Start(ctx context.Context) error {
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer flushCancel()
 	flushErr := c.batchManager.Close(flushCtx)
+	cancel()
+	spillWG.Wait()
 
 	if fatalErr := c.getFatalError(); fatalErr != nil {
 		return fatalErr
@@ -317,6 +463,10 @@ func (c *connector) listener(lCtx *replication.ListenerContext) {
 	switch m := lCtx.Message.(type) {
 	case *format.Relation:
 		c.schemaCache.Put(m)
+		if err := c.refreshPrimaryKey(ctx, m); err != nil {
+			c.handleMappingError(ctx, err, &chcdc.Message{Operation: "schema", Schema: m.Namespace, Table: m.Name, Relation: m}, seq, false)
+			return
+		}
 		if mode := c.cfg.ClickHouse.SchemaEvolution.Mode; mode != "" && mode != config.SchemaEvolutionIgnore {
 			if rule, ok := c.cfg.ClickHouse.ResolveTableRule(m.Namespace, m.Name); ok {
 				if err := clickhouse.HandleRelationSchemaEvolution(ctx, c.schemaInspector, c.client, m, rule, c.cfg.ClickHouse); err != nil {
@@ -360,6 +510,7 @@ func (c *connector) listener(lCtx *replication.ListenerContext) {
 			CommitLSN:             lCtx.CommitLSN,
 			XID:                   resolveXID(m.XID, lCtx.Xid),
 			Relation:              rel,
+			PrimaryKey:            c.primaryKey(m.OID),
 			NewData:               m.NewDecoded,
 			OldData:               m.OldDecoded,
 			UnchangedToastColumns: m.UnchangedToastColumns,
@@ -494,7 +645,17 @@ func (c *connector) dispatchEvent(ctx context.Context, msg *chcdc.Message, seq u
 				}
 				return
 			}
+			if c.spillIdle != nil {
+				if idle, err := c.spillIdle(ctx); err != nil || !idle {
+					c.recordFatal(errors.Join(fmt.Errorf("%w: %s.%s", ErrTruncateWhileSpilling, action.Database, action.Table), err))
+					return
+				}
+			}
 			if err := c.writer.TruncateTable(ctx, action.Database, action.Table); err != nil {
+				if errors.Is(err, writer.ErrCircuitOpen) {
+					c.recordFatal(fmt.Errorf("%w: %s.%s: %w", ErrTruncateWhileSpilling, action.Database, action.Table, err))
+					return
+				}
 				// A handled failure retires this part only; the remaining
 				// tables of the same TRUNCATE must still run so the
 				// sequence can complete.

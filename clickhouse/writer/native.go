@@ -2,6 +2,7 @@ package writer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -26,7 +27,40 @@ type NativeWriter struct {
 	metrics         *metric.Metrics
 	logger          logger.Logger
 	// onToken, when set by tests, observes the dedup token of every write attempt.
-	onToken func(string)
+	onToken        func(string)
+	gate           RetryGate
+	attemptTimeout time.Duration
+}
+
+// ErrCircuitOpen is returned, wrapping the last write error, when a retry
+// loop is cut short because the spill circuit opened.
+var ErrCircuitOpen = errors.New("spill circuit is open")
+
+// RetryGate watches write retries and can cut them short: the spill
+// circuit breaker. Failure is called for every retryable error, Success for
+// every successful attempt. Once Opened is closed, retrying stops.
+type RetryGate interface {
+	Failure()
+	Success()
+	IsOpen() bool
+	Opened() <-chan struct{}
+}
+
+// SetRetryGate attaches the spill circuit breaker. Call it before writing.
+// attemptTimeout, if positive, bounds each write attempt: a frozen server
+// makes a write hang rather than fail (clickhouse-go times out reads only
+// when the context has a deadline), and the breaker only sees failures.
+func (w *NativeWriter) SetRetryGate(g RetryGate, attemptTimeout time.Duration) {
+	w.gate = g
+	w.attemptTimeout = attemptTimeout
+}
+
+// attempt returns the context for one write attempt.
+func (w *NativeWriter) attempt(ctx context.Context) (context.Context, context.CancelFunc) {
+	if w.attemptTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, w.attemptTimeout)
 }
 
 // NewNativeWriter creates a NativeWriter. Pass the inspector that schema
@@ -58,7 +92,10 @@ func (w *NativeWriter) WriteBatch(ctx context.Context, batch *clickhouse.Batch) 
 	start := time.Now()
 	token := ""
 	if w.cfg.DedupTokenEnabled() {
-		token = dedupToken(w.slotName, batch, uuid.NewString)
+		token = batch.DedupToken
+		if token == "" {
+			token = dedupToken(w.slotName, batch, uuid.NewString)
+		}
 	}
 
 	result := &clickhouse.BatchResult{
@@ -74,7 +111,9 @@ func (w *NativeWriter) WriteBatch(ctx context.Context, batch *clickhouse.Batch) 
 	schemaRefreshed := false
 	err := w.withRetry(ctx, batch.Database, batch.Table, func(attempt int) (bool, error) {
 		result.Attempts = attempt
-		err := w.writeOnce(ctx, batch, token)
+		actx, cancel := w.attempt(ctx)
+		err := w.writeOnce(actx, batch, token)
+		cancel()
 		if err == nil {
 			return false, nil
 		}
@@ -177,7 +216,9 @@ func (w *NativeWriter) writeOnce(ctx context.Context, batch *clickhouse.Batch, d
 func (w *NativeWriter) TruncateTable(ctx context.Context, database, table string) error {
 	query := buildTruncateQuery(database, table, w.cfg.Cluster)
 	return w.withRetry(ctx, database, table, func(_ int) (bool, error) {
-		err := w.client.Exec(ctx, query)
+		actx, cancel := w.attempt(ctx)
+		err := w.client.Exec(actx, query)
+		cancel()
 		if err == nil {
 			return false, nil
 		}
@@ -204,13 +245,24 @@ func (w *NativeWriter) withRetry(ctx context.Context, database, table string, fn
 		multiplier = 2.0
 	}
 
+	var opened <-chan struct{} // nil without a gate: never ready
 	for attempt := 1; ; attempt++ {
 		retryable, err := fn(attempt)
 		if err == nil {
+			if w.gate != nil {
+				w.gate.Success()
+			}
 			return nil
 		}
 		if !retryable {
 			return err
+		}
+		if w.gate != nil {
+			w.gate.Failure()
+			if w.gate.IsOpen() {
+				return fmt.Errorf("%w: %w", ErrCircuitOpen, err)
+			}
+			opened = w.gate.Opened()
 		}
 		if w.cfg.Retry.MaxAttempts > 0 && attempt >= w.cfg.Retry.MaxAttempts {
 			return err
@@ -240,6 +292,9 @@ func (w *NativeWriter) withRetry(ctx context.Context, database, table string, fn
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-opened:
+			timer.Stop()
+			return fmt.Errorf("%w: %w", ErrCircuitOpen, err)
 		case <-timer.C:
 		}
 

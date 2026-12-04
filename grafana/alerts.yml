@@ -31,3 +31,12 @@ groups:
         annotations:
           summary: "Permanent CDC errors on {{ $labels.database }}.{{ $labels.table }}"
           description: "Non-retryable schema, type, or TOAST errors ({{ $labels.reason }}) occurred in the last 5 minutes."
+
+      - alert: ClickHouseSpillCircuitOpen
+        expr: go_pq_cdc_clickhouse_spill_circuit_open == 1
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ClickHouse CDC is spilling to SQS"
+          description: "The spill circuit has been open for more than 10 minutes: ClickHouse writes are failing and new batches go to the SQS spill queue (spill_queue_approx_messages). A TRUNCATE in this state stops the connector."

@@ -96,6 +96,8 @@ type mockClient struct {
 	sendFailures int32
 	sendErr      error
 	rowMode      bool
+	// hang makes PrepareBatch block until its context ends, like a frozen server.
+	hang bool
 }
 
 func (c *mockClient) Ping(context.Context) error { return nil }
@@ -108,7 +110,11 @@ func (c *mockClient) Exec(_ context.Context, query string, _ ...any) error {
 	c.execQueries = append(c.execQueries, query)
 	return nil
 }
-func (c *mockClient) PrepareBatch(_ context.Context, query string, _ ...driver.PrepareBatchOption) (driver.Batch, error) {
+func (c *mockClient) PrepareBatch(ctx context.Context, query string, _ ...driver.PrepareBatchOption) (driver.Batch, error) {
+	if c.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	c.prepQueries = append(c.prepQueries, query)
 	var err error
 	if c.sendFailures > 0 {

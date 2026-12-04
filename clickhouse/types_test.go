@@ -177,3 +177,24 @@ func TestConvertValue_NullHandling(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), v)
 }
+
+// A NaN or infinite float has no Decimal value. shopspring/decimal panics on
+// it, and a panic in an async flush goroutine would crash the process.
+func TestConvertValue_NonFiniteFloatToDecimalIsAnError(t *testing.T) {
+	for _, v := range []any{
+		math.NaN(), math.Inf(1), math.Inf(-1),
+		float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1)),
+	} {
+		for _, chType := range []string{"Decimal(18, 2)", "Nullable(Decimal(38, 10))"} {
+			var err error
+			require.NotPanics(t, func() {
+				_, err = ConvertValue(v, chType, false, config.NullPolicyDefault)
+			}, "%T %v into %s", v, v, chType)
+			assert.Error(t, err, "%T %v into %s", v, v, chType)
+		}
+	}
+
+	got, err := ConvertValue(1.25, "Decimal(18, 2)", false, config.NullPolicyDefault)
+	require.NoError(t, err)
+	assert.True(t, decimal.RequireFromString("1.25").Equal(got.(decimal.Decimal)))
+}

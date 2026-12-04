@@ -530,8 +530,16 @@ func toDecimal(val any) (decimal.Decimal, error) {
 	case uint64:
 		return decimal.NewFromBigInt(new(big.Int).SetUint64(v), 0), nil
 	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			// decimal.NewFromFloat32 panics on these.
+			return decimal.Zero, errors.New("NaN or infinite float cannot be converted to Decimal")
+		}
 		return decimal.NewFromFloat32(v), nil
 	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			// decimal.NewFromFloat panics on these.
+			return decimal.Zero, errors.New("NaN or infinite float cannot be converted to Decimal")
+		}
 		return decimal.NewFromFloat(v), nil
 	default:
 		return decimal.Zero, fmt.Errorf("cannot convert %T to Decimal", val)

@@ -48,6 +48,10 @@ type Batch struct {
 	// snapshot row shares the same snapshot LSN, so the LSN range cannot
 	// identify a snapshot batch.
 	Snapshot bool
+	// DedupToken, when set, is the insert_deduplication_token to write the
+	// batch with. A batch replayed from the spill queue carries the token it
+	// was spilled with, so every replay of it uses the same token.
+	DedupToken string
 }
 
 // BatchResult contains telemetry and outcome details for a completed batch write.

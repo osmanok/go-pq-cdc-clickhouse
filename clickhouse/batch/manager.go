@@ -14,10 +14,21 @@ import (
 	"github.com/osmanok/go-pq-cdc-clickhouse/clickhouse/writer"
 	"github.com/osmanok/go-pq-cdc-clickhouse/config"
 	"github.com/osmanok/go-pq-cdc-clickhouse/metric"
+	"github.com/osmanok/go-pq-cdc-clickhouse/spill"
 )
 
 // ErrorHandler is an optional hook invoked when writing a batch fails permanently.
 type ErrorHandler func(ctx context.Context, err error, batch *clickhouse.Batch) error
+
+// Spiller sends batches to the spill queue while the spill circuit is open.
+type Spiller interface {
+	// Active reports whether the circuit is open.
+	Active() bool
+	// Spill returns nil only when every part of the batch was accepted.
+	Spill(ctx context.Context, batch *clickhouse.Batch) error
+}
+
+const maxSpillBackoff = 30 * time.Second
 
 // Manager buffers incoming ClickHouse actions per table, flushes by count, byte size,
 // or ticker interval, enforces global memory backpressure, and advances AckTracker
@@ -49,6 +60,65 @@ type Manager struct {
 	startOnce  sync.Once
 	closeOnce  sync.Once
 	closed     atomic.Bool
+
+	spill        Spiller
+	spillBackoff time.Duration
+}
+
+// SetSpill enables spilling. Call it before Start.
+func (m *Manager) SetSpill(s Spiller) {
+	m.spill = s
+	if m.spillBackoff == 0 {
+		m.spillBackoff = 500 * time.Millisecond
+	}
+}
+
+// write writes batch to ClickHouse, or to the spill queue while the spill
+// circuit is open; spilled reports the latter. Without spill, and for
+// snapshot batches, it is one WriteBatch call, as before. With spill, a
+// retryable error is retried (or spilled once the circuit opens) and never
+// reaches the permanent-error path; a failed send is retried with backoff
+// while the batch's bytes stay buffered, so backpressure holds and nothing
+// is acked or dropped.
+func (m *Manager) write(ctx context.Context, batch *clickhouse.Batch) (res *clickhouse.BatchResult, spilled bool, err error) {
+	if m.spill == nil || batch.Snapshot {
+		res, err = m.writer.WriteBatch(ctx, batch)
+		return res, false, err
+	}
+	spillable := true
+	backoff := m.spillBackoff
+	for {
+		if spillable && m.spill.Active() {
+			err = m.spill.Spill(ctx, batch)
+			if err == nil {
+				return nil, true, nil
+			}
+			spillable = !errors.Is(err, spill.ErrNotSpillable)
+			if m.logger != nil {
+				// The error names types and columns, never row values.
+				m.logger.Warn("spill failed; retrying", "database", batch.Database, "table", batch.Table,
+					"rows", len(batch.Actions), "firstLSN", batch.FirstLSN.String(), "lastLSN", batch.LastLSN.String(),
+					"willRetryClickHouse", !spillable, "error", err)
+			}
+		} else {
+			res, err = m.writer.WriteBatch(ctx, batch)
+			circuitOpen := errors.Is(err, writer.ErrCircuitOpen)
+			if err == nil || (!circuitOpen && !writer.IsRetryable(ctx, err)) {
+				return res, false, err
+			}
+			if spillable && circuitOpen {
+				continue // spill right away
+			}
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, false, ctx.Err()
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, maxSpillBackoff)
+	}
 }
 
 // NewManager creates a per-table batch Manager.
@@ -354,7 +424,15 @@ func (m *Manager) executeFlush(ctx context.Context, buf *tableBuffer, batch *cli
 	buf.flushMu.Lock()
 	defer buf.flushMu.Unlock()
 
-	res, err := m.writer.WriteBatch(ctx, batch)
+	res, spilled, err := m.write(ctx, batch)
+	if spilled {
+		// Every chunk is in the queue: the WAL positions may be acknowledged.
+		if m.ackTracker != nil && len(batch.Seqs) > 0 {
+			_ = m.ackTracker.MarkDone(batch.Seqs...)
+			m.metrics.SetAckWatermarkLag(m.ackTracker.Pending())
+		}
+		return nil
+	}
 	if err != nil {
 		m.metrics.IncBatchFlushed(batch.Database, batch.Table, batch.Reason, "error")
 		if m.responseHandler != nil {

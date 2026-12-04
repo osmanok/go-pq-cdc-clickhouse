@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -56,7 +57,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	connector, err := clickhousecdc.NewConnectorWithConfigFile(ctx, configPath, nil)
+	cfg, err := config.ReadConfigFile(configPath)
+	if err != nil {
+		slog.Error("failed to read config", "error", err)
+		os.Exit(1)
+	}
+	if err := checkCLISupport(cfg); err != nil {
+		slog.Error("unsupported configuration", "error", err)
+		os.Exit(2)
+	}
+
+	connector, err := clickhousecdc.NewConnector(ctx, cfg, nil)
 	if err != nil {
 		slog.Error("failed to initialize clickhouse cdc connector", "error", err)
 		os.Exit(1)
@@ -71,6 +82,17 @@ func main() {
 		slog.Error("connector exited with error", "error", err)
 		os.Exit(1)
 	}
+}
+
+// checkCLISupport rejects settings the CLI cannot honour. Spill needs a queue
+// client (for SQS, the AWS SDK), which lives in a separate module that the CLI
+// does not import.
+func checkCLISupport(cfg config.Config) error {
+	if cfg.ClickHouse.Spill.Enabled {
+		return errors.New("clickhouse.spill.enabled is not supported by the CLI: spill is library-only; " +
+			"embed the connector and pass the queue with clickhousecdc.WithSpillQueue")
+	}
+	return nil
 }
 
 func runGenerateDDL(args []string) error {
