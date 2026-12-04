@@ -65,7 +65,7 @@ func TestRetryGate_OpenCircuitStopsUnlimitedRetries(t *testing.T) {
 	cfg.Retry.MaxAttempts = 0
 	w := NewNativeWriter(client, nil, cfg, "slot_a", nil)
 	gate := newFakeGate(3)
-	w.SetRetryGate(gate)
+	w.SetRetryGate(gate, 0)
 
 	_, err := w.WriteBatch(context.Background(), gateBatch())
 	require.Error(t, err)
@@ -83,7 +83,7 @@ func TestRetryGate_OpenCircuitWakesABackoffWait(t *testing.T) {
 	cfg.Retry.MaxInterval = time.Hour
 	w := NewNativeWriter(client, nil, cfg, "slot_a", nil)
 	gate := newFakeGate(1000)
-	w.SetRetryGate(gate)
+	w.SetRetryGate(gate, 0)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -109,7 +109,7 @@ func TestRetryGate_SeesSuccessAndIgnoresPermanentErrors(t *testing.T) {
 	client := &mockClient{schemaCols: [][3]string{{"id", "Int64", ""}}, sendFailures: 1, sendErr: io.EOF}
 	w := NewNativeWriter(client, nil, testWriterConfig(), "slot_a", nil)
 	gate := newFakeGate(1000)
-	w.SetRetryGate(gate)
+	w.SetRetryGate(gate, 0)
 
 	_, err := w.WriteBatch(context.Background(), gateBatch())
 	require.NoError(t, err)
@@ -119,7 +119,7 @@ func TestRetryGate_SeesSuccessAndIgnoresPermanentErrors(t *testing.T) {
 	permanent := &mockClient{schemaCols: [][3]string{{"id", "Int64", ""}}, sendFailures: 1, sendErr: errors.New("syntax error")}
 	w = NewNativeWriter(permanent, nil, testWriterConfig(), "slot_a", nil)
 	gate = newFakeGate(1)
-	w.SetRetryGate(gate)
+	w.SetRetryGate(gate, 0)
 	_, err = w.WriteBatch(context.Background(), gateBatch())
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrCircuitOpen)
@@ -146,4 +146,51 @@ func TestWriteBatch_UsesTheBatchDedupToken(t *testing.T) {
 	res, err = w.WriteBatch(context.Background(), b)
 	require.NoError(t, err)
 	assert.Empty(t, res.DedupToken, "dedupToken: false is respected")
+}
+
+// A frozen ClickHouse makes a write hang instead of fail (clickhouse-go only
+// times out reads when the context has a deadline). Each attempt therefore
+// gets a deadline, so the hang counts as a retryable failure and the circuit
+// can open.
+func TestRetryGate_HangingWriteCountsAsAFailure(t *testing.T) {
+	client := &mockClient{schemaCols: [][3]string{{"id", "Int64", ""}}, hang: true}
+	w := NewNativeWriter(client, nil, testWriterConfig(), "slot_a", nil)
+	gate := newFakeGate(2)
+	w.SetRetryGate(gate, 20*time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.WriteBatch(context.Background(), gateBatch())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, ErrCircuitOpen)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a hanging write never reached the circuit breaker")
+	}
+}
+
+func TestRetryGate_HangingTruncateCountsAsAFailure(t *testing.T) {
+	client := &mockClient{schemaCols: [][3]string{{"id", "Int64", ""}}}
+	w := NewNativeWriter(hangingExec{client}, nil, testWriterConfig(), "slot_a", nil)
+	gate := newFakeGate(2)
+	w.SetRetryGate(gate, 20*time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() { done <- w.TruncateTable(context.Background(), "analytics", "users") }()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, ErrCircuitOpen)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a hanging truncate never reached the circuit breaker")
+	}
+}
+
+type hangingExec struct{ *mockClient }
+
+func (h hangingExec) Exec(ctx context.Context, _ string, _ ...any) error {
+	<-ctx.Done()
+	return ctx.Err()
 }

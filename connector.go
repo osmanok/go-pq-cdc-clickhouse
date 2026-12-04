@@ -262,7 +262,9 @@ func (c *connector) enableSpill(q spill.Queue, w *writer.NativeWriter) error {
 		Wait:        time.Duration(s.Drain.WaitTimeSeconds) * time.Second,
 		Visibility:  s.VisibilityTimeout,
 	})
-	w.SetRetryGate(c.spillBreaker)
+	// A frozen ClickHouse makes a write hang rather than fail; bounding each
+	// attempt by readTimeout turns that hang into a failure the circuit sees.
+	w.SetRetryGate(c.spillBreaker, c.cfg.ClickHouse.ReadTimeout)
 	c.batchManager.SetSpill(spill.NewSpiller(codec, q, c.spillBreaker, c.metrics, c.logger))
 	c.spillIdle = c.spillDrainer.Idle
 	return nil

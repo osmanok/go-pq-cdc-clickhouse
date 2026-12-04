@@ -27,8 +27,9 @@ type NativeWriter struct {
 	metrics         *metric.Metrics
 	logger          logger.Logger
 	// onToken, when set by tests, observes the dedup token of every write attempt.
-	onToken func(string)
-	gate    RetryGate
+	onToken        func(string)
+	gate           RetryGate
+	attemptTimeout time.Duration
 }
 
 // ErrCircuitOpen is returned, wrapping the last write error, when a retry
@@ -46,8 +47,20 @@ type RetryGate interface {
 }
 
 // SetRetryGate attaches the spill circuit breaker. Call it before writing.
-func (w *NativeWriter) SetRetryGate(g RetryGate) {
+// attemptTimeout, if positive, bounds each write attempt: a frozen server
+// makes a write hang rather than fail (clickhouse-go times out reads only
+// when the context has a deadline), and the breaker only sees failures.
+func (w *NativeWriter) SetRetryGate(g RetryGate, attemptTimeout time.Duration) {
 	w.gate = g
+	w.attemptTimeout = attemptTimeout
+}
+
+// attempt returns the context for one write attempt.
+func (w *NativeWriter) attempt(ctx context.Context) (context.Context, context.CancelFunc) {
+	if w.attemptTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, w.attemptTimeout)
 }
 
 // NewNativeWriter creates a NativeWriter. Pass the inspector that schema
@@ -98,7 +111,9 @@ func (w *NativeWriter) WriteBatch(ctx context.Context, batch *clickhouse.Batch) 
 	schemaRefreshed := false
 	err := w.withRetry(ctx, batch.Database, batch.Table, func(attempt int) (bool, error) {
 		result.Attempts = attempt
-		err := w.writeOnce(ctx, batch, token)
+		actx, cancel := w.attempt(ctx)
+		err := w.writeOnce(actx, batch, token)
+		cancel()
 		if err == nil {
 			return false, nil
 		}
@@ -201,7 +216,9 @@ func (w *NativeWriter) writeOnce(ctx context.Context, batch *clickhouse.Batch, d
 func (w *NativeWriter) TruncateTable(ctx context.Context, database, table string) error {
 	query := buildTruncateQuery(database, table, w.cfg.Cluster)
 	return w.withRetry(ctx, database, table, func(_ int) (bool, error) {
-		err := w.client.Exec(ctx, query)
+		actx, cancel := w.attempt(ctx)
+		err := w.client.Exec(actx, query)
+		cancel()
 		if err == nil {
 			return false, nil
 		}
