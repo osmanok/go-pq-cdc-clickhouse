@@ -69,6 +69,62 @@ type connector struct {
 	spillBreaker *spill.Breaker
 	spillDrainer *spill.Drainer
 	spillIdle    func(context.Context) (bool, error)
+
+	// pkLookup reads a table's primary key (pg_index); pkByOID caches it for
+	// REPLICA IDENTITY FULL relations without a configured primaryKey.
+	pkLookup func(ctx context.Context, schema, table string) ([]string, error)
+	pkMu     sync.Mutex
+	pkByOID  map[uint32][]string
+}
+
+// refreshPrimaryKey looks up the real primary key of a REPLICA IDENTITY FULL
+// relation, whose flags mark every column as a key. It runs once per
+// Relation message, which PostgreSQL sends before a table's first change
+// and after a schema change.
+func (c *connector) refreshPrimaryKey(ctx context.Context, rel *format.Relation) error {
+	c.pkMu.Lock()
+	delete(c.pkByOID, rel.OID)
+	c.pkMu.Unlock()
+	if rel.ReplicaID != chcdc.ReplicaIdentityFull || c.pkLookup == nil {
+		return nil
+	}
+	if rule, ok := c.cfg.ClickHouse.ResolveTableRule(rel.Namespace, rel.Name); !ok || len(rule.PrimaryKey) > 0 {
+		return nil
+	}
+	pks, err := c.pkLookup(ctx, rel.Namespace, rel.Name)
+	if err != nil {
+		return fmt.Errorf("look up primary key of %s.%s: %w", rel.Namespace, rel.Name, err)
+	}
+	c.pkMu.Lock()
+	if c.pkByOID == nil {
+		c.pkByOID = map[uint32][]string{}
+	}
+	c.pkByOID[rel.OID] = pks
+	c.pkMu.Unlock()
+	return nil
+}
+
+func (c *connector) primaryKey(oid uint32) []string {
+	c.pkMu.Lock()
+	defer c.pkMu.Unlock()
+	return c.pkByOID[oid]
+}
+
+// lookupPrimaryKey reads a table's primary-key columns from pg_index.
+func lookupPrimaryKey(dsn string) func(ctx context.Context, schema, table string) ([]string, error) {
+	return func(ctx context.Context, schema, table string) ([]string, error) {
+		info, err := clickhouse.IntrospectPGTable(ctx, dsn, schema, table)
+		if err != nil {
+			return nil, err
+		}
+		var pks []string
+		for _, col := range info.Columns {
+			if col.IsPrimaryKey {
+				pks = append(pks, col.Name)
+			}
+		}
+		return pks, nil
+	}
 }
 
 // ErrTruncateWhileSpilling stops the connector when a TRUNCATE arrives while
@@ -179,6 +235,7 @@ func NewConnector(ctx context.Context, cfg config.Config, mapper chcdc.Mapper, o
 		logger:          log,
 		fatalCh:         make(chan struct{}),
 		runCtx:          ctx,
+		pkLookup:        lookupPrimaryKey(cfg.CDC.DSN()),
 	}
 
 	// One writer for both protocols: the client already speaks native or HTTP.
@@ -406,6 +463,10 @@ func (c *connector) listener(lCtx *replication.ListenerContext) {
 	switch m := lCtx.Message.(type) {
 	case *format.Relation:
 		c.schemaCache.Put(m)
+		if err := c.refreshPrimaryKey(ctx, m); err != nil {
+			c.handleMappingError(ctx, err, &chcdc.Message{Operation: "schema", Schema: m.Namespace, Table: m.Name, Relation: m}, seq, false)
+			return
+		}
 		if mode := c.cfg.ClickHouse.SchemaEvolution.Mode; mode != "" && mode != config.SchemaEvolutionIgnore {
 			if rule, ok := c.cfg.ClickHouse.ResolveTableRule(m.Namespace, m.Name); ok {
 				if err := clickhouse.HandleRelationSchemaEvolution(ctx, c.schemaInspector, c.client, m, rule, c.cfg.ClickHouse); err != nil {
@@ -449,6 +510,7 @@ func (c *connector) listener(lCtx *replication.ListenerContext) {
 			CommitLSN:             lCtx.CommitLSN,
 			XID:                   resolveXID(m.XID, lCtx.Xid),
 			Relation:              rel,
+			PrimaryKey:            c.primaryKey(m.OID),
 			NewData:               m.NewDecoded,
 			OldData:               m.OldDecoded,
 			UnchangedToastColumns: m.UnchangedToastColumns,

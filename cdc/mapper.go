@@ -243,8 +243,14 @@ func pkChanged(rule config.ResolvedTableRule, event *Message) bool {
 		return false
 	}
 
+	// The configured key, else the looked-up key, else the relation's key
+	// flags. Under REPLICA IDENTITY FULL the flags mark every column, so
+	// they would make every UPDATE look like a key change.
 	pks := rule.PrimaryKey
 	if len(pks) == 0 {
+		pks = event.PrimaryKey
+	}
+	if len(pks) == 0 && (event.Relation == nil || event.Relation.ReplicaID != ReplicaIdentityFull) {
 		pks = PrimaryKeys(event.Relation)
 	}
 	if len(pks) == 0 {

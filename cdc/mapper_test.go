@@ -209,11 +209,10 @@ func TestDefaultMapper_AppendOnlyAndTruncate(t *testing.T) {
 	assert.Equal(t, "orders_changelog", actions[0].Table)
 }
 
-// With REPLICA IDENTITY FULL, pgoutput flags every column as a key column,
-// so any UPDATE looks like a key change and is split into a tombstone and an
-// upsert for the same key. Replayed from the spill queue in any order, the
-// upsert must still win: the tombstone's version must be lower.
-func TestDefaultMapper_ReplicaIdentityFullUpdateIsOrderIndependent(t *testing.T) {
+// A primary-key change is split into a tombstone and an upsert. Replayed
+// from the spill queue in any order, the upsert must still win: the
+// tombstone's version must be lower.
+func TestDefaultMapper_PKSplitIsOrderIndependent(t *testing.T) {
 	cfg := testCHConfig()
 	cfg.TableMapping = map[string]config.TableRuleConfig{"public.users": {Table: "users"}}
 	mapper := DefaultMapper(&cfg, logger.NewSlog(0))
@@ -221,9 +220,9 @@ func TestDefaultMapper_ReplicaIdentityFullUpdateIsOrderIndependent(t *testing.T)
 	rel := &format.Relation{OID: 100, Namespace: "public", Name: "users", ReplicaID: 'f',
 		Columns: []tuple.RelationColumn{{Name: "id", Flags: 1}, {Name: "name", Flags: 1}}}
 	actions, err := mapper(&Message{
-		Operation: OperationUpdate, Schema: "public", Table: "users", LSN: pq.LSN(9000), Relation: rel,
+		Operation: OperationUpdate, Schema: "public", Table: "users", LSN: pq.LSN(9000), Relation: rel, PrimaryKey: []string{"id"},
 		OldData: map[string]any{"id": int64(9), "name": "old"},
-		NewData: map[string]any{"id": int64(9), "name": "new"},
+		NewData: map[string]any{"id": int64(10), "name": "new"},
 	})
 	require.NoError(t, err)
 	require.Len(t, actions, 2)
@@ -233,4 +232,47 @@ func TestDefaultMapper_ReplicaIdentityFullUpdateIsOrderIndependent(t *testing.T)
 	assert.Equal(t, uint64(9000), upsert.Version, "_version stays the event LSN")
 	assert.Less(t, tombstone.Version, upsert.Version)
 	assert.Greater(t, tombstone.Version, uint64(0))
+}
+
+// Under REPLICA IDENTITY FULL the relation flags every column as a key, so
+// they cannot tell a primary-key change from any other UPDATE. The real key
+// (Message.PrimaryKey, looked up from pg_index) decides instead.
+func TestDefaultMapper_ReplicaIdentityFullUsesTheRealPrimaryKey(t *testing.T) {
+	cfg := testCHConfig()
+	cfg.TableMapping = map[string]config.TableRuleConfig{"public.users": {Table: "users"}}
+	mapper := DefaultMapper(&cfg, logger.NewSlog(0))
+	rel := &format.Relation{OID: 100, Namespace: "public", Name: "users", ReplicaID: 'f',
+		Columns: []tuple.RelationColumn{{Name: "id", Flags: 1}, {Name: "status", Flags: 1}}}
+	update := func(pk []string, oldID, newID int64) []clickhouse.Action {
+		t.Helper()
+		actions, err := mapper(&Message{
+			Operation: OperationUpdate, Schema: "public", Table: "users", LSN: pq.LSN(9000), Relation: rel, PrimaryKey: pk,
+			OldData: map[string]any{"id": oldID, "status": "draft"},
+			NewData: map[string]any{"id": newID, "status": "paid"},
+		})
+		require.NoError(t, err)
+		return actions
+	}
+
+	t.Run("non-key change is one upsert", func(t *testing.T) {
+		actions := update([]string{"id"}, 9, 9)
+		require.Len(t, actions, 1)
+		assert.False(t, actions[0].IsDelete)
+		assert.Equal(t, uint64(9000), actions[0].Version)
+	})
+	t.Run("key change is a tombstone and an upsert", func(t *testing.T) {
+		actions := update([]string{"id"}, 9, 10)
+		require.Len(t, actions, 2)
+		assert.Equal(t, int64(9), actions[0].Values["id"])
+		assert.True(t, actions[0].IsDelete)
+		assert.Equal(t, int64(10), actions[1].Values["id"])
+	})
+	t.Run("unknown key under FULL does not split", func(t *testing.T) {
+		require.Len(t, update(nil, 9, 9), 1)
+	})
+	t.Run("configured primaryKey wins", func(t *testing.T) {
+		cfg.TableMapping["public.users"] = config.TableRuleConfig{Table: "users", PrimaryKey: []string{"status"}}
+		defer func() { cfg.TableMapping["public.users"] = config.TableRuleConfig{Table: "users"} }()
+		require.Len(t, update([]string{"id"}, 9, 9), 2, "status is the configured key and it changed")
+	})
 }

@@ -310,7 +310,7 @@ func (e *spillEnv) start(t *testing.T, ctx context.Context) (<-chan error, func(
 	q, err := sqsspill.New(ctx, e.queueURL)
 	require.NoError(t, err)
 	cfg := e.cfg
-	base := chcdc.DefaultMapper(&cfg.ClickHouse, logger.NewSlog(0))
+	base := chcdc.DefaultMapperWithMetrics(&cfg.ClickHouse, logger.NewSlog(0), e.metrics)
 	mapper := func(ev *chcdc.Message) ([]clickhouse.Action, error) {
 		e.types.record(ev.NewData)
 		return base(ev)
@@ -618,6 +618,10 @@ func TestSpill_OutageSpillsAndDrains(t *testing.T) {
 	require.Eventually(t, func() bool { return e.queueDepth(t, e.queueURL) == 0 }, 60*time.Second, 500*time.Millisecond)
 	assert.Positive(t, testutil.ToFloat64(e.metrics.DrainedRowsTotal.WithLabelValues(chDB, e.table)))
 	assert.Zero(t, e.queueDepth(t, e.dlqURL), "nothing went to the DLQ")
+	// REPLICA IDENTITY FULL flags every column as a key; the primary key
+	// read from pg_index must make only the real key change (id 7 -> 1007)
+	// a split, not every UPDATE.
+	assert.InDelta(t, 1, testutil.ToFloat64(e.metrics.PKUpdatesSplitTotal.WithLabelValues(chDB, e.table)), 0)
 }
 
 // Scenario 2: the process stops in the middle of the drain; after a restart
