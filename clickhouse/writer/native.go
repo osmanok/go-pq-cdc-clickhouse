@@ -2,6 +2,7 @@ package writer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -27,6 +28,26 @@ type NativeWriter struct {
 	logger          logger.Logger
 	// onToken, when set by tests, observes the dedup token of every write attempt.
 	onToken func(string)
+	gate    RetryGate
+}
+
+// ErrCircuitOpen is returned, wrapping the last write error, when a retry
+// loop is cut short because the spill circuit opened.
+var ErrCircuitOpen = errors.New("spill circuit is open")
+
+// RetryGate watches write retries and can cut them short: the spill
+// circuit breaker. Failure is called for every retryable error, Success for
+// every successful attempt. Once Opened is closed, retrying stops.
+type RetryGate interface {
+	Failure()
+	Success()
+	IsOpen() bool
+	Opened() <-chan struct{}
+}
+
+// SetRetryGate attaches the spill circuit breaker. Call it before writing.
+func (w *NativeWriter) SetRetryGate(g RetryGate) {
+	w.gate = g
 }
 
 // NewNativeWriter creates a NativeWriter. Pass the inspector that schema
@@ -58,7 +79,10 @@ func (w *NativeWriter) WriteBatch(ctx context.Context, batch *clickhouse.Batch) 
 	start := time.Now()
 	token := ""
 	if w.cfg.DedupTokenEnabled() {
-		token = dedupToken(w.slotName, batch, uuid.NewString)
+		token = batch.DedupToken
+		if token == "" {
+			token = dedupToken(w.slotName, batch, uuid.NewString)
+		}
 	}
 
 	result := &clickhouse.BatchResult{
@@ -204,13 +228,24 @@ func (w *NativeWriter) withRetry(ctx context.Context, database, table string, fn
 		multiplier = 2.0
 	}
 
+	var opened <-chan struct{} // nil without a gate: never ready
 	for attempt := 1; ; attempt++ {
 		retryable, err := fn(attempt)
 		if err == nil {
+			if w.gate != nil {
+				w.gate.Success()
+			}
 			return nil
 		}
 		if !retryable {
 			return err
+		}
+		if w.gate != nil {
+			w.gate.Failure()
+			if w.gate.IsOpen() {
+				return fmt.Errorf("%w: %w", ErrCircuitOpen, err)
+			}
+			opened = w.gate.Opened()
 		}
 		if w.cfg.Retry.MaxAttempts > 0 && attempt >= w.cfg.Retry.MaxAttempts {
 			return err
@@ -240,6 +275,9 @@ func (w *NativeWriter) withRetry(ctx context.Context, database, table string, fn
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-opened:
+			timer.Stop()
+			return fmt.Errorf("%w: %w", ErrCircuitOpen, err)
 		case <-timer.C:
 		}
 
