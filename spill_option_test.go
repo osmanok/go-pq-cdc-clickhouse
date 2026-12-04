@@ -2,12 +2,20 @@ package clickhousecdc
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	cdcConfig "github.com/Trendyol/go-pq-cdc/config"
+	"github.com/Trendyol/go-pq-cdc/pq/message/format"
+	"github.com/Trendyol/go-pq-cdc/pq/message/tuple"
 	"github.com/Trendyol/go-pq-cdc/pq/publication"
+	"github.com/Trendyol/go-pq-cdc/pq/replication"
 	"github.com/Trendyol/go-pq-cdc/pq/slot"
+	"github.com/osmanok/go-pq-cdc-clickhouse/clickhouse/writer"
 	"github.com/osmanok/go-pq-cdc-clickhouse/config"
 	"github.com/osmanok/go-pq-cdc-clickhouse/spill"
 	"github.com/stretchr/testify/assert"
@@ -89,4 +97,61 @@ func TestNewConnector_InvalidSpillConfigFailsValidation(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "config validation")
 	assert.Contains(t, err.Error(), "clickhouse.spill.queueURL")
+}
+
+// A TRUNCATE is not versioned: rows replayed from the queue after it would
+// reappear. While spilling it stops the connector instead.
+func TestConnectorListener_TruncateWhileSpillingIsFatal(t *testing.T) {
+	tests := []struct {
+		name      string
+		idle      func(context.Context) (bool, error)
+		wantFatal bool
+	}{
+		{"circuit open or queue not empty", func(context.Context) (bool, error) { return false, nil }, true},
+		{"queue state unknown", func(context.Context) (bool, error) { return false, errors.New("access denied") }, true},
+		{"idle", func(context.Context) (bool, error) { return true, nil }, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, fw := newTestConnector(t, config.ClickHouseConfig{TruncatePolicy: config.TruncatePolicyTruncateTable})
+			c.spillIdle = tt.idle
+
+			rel := &format.Relation{OID: 10, Namespace: "public", Name: "users", Columns: []tuple.RelationColumn{{Name: "id", Flags: 1}}}
+			c.listener(&replication.ListenerContext{Context: context.Background(), Message: rel, Ack: func() error { return nil }})
+			var acked atomic.Bool
+			c.listener(&replication.ListenerContext{
+				Context: context.Background(),
+				Message: &format.Truncate{Relations: []*format.Relation{rel}},
+				Ack:     func() error { acked.Store(true); return nil },
+			})
+
+			if tt.wantFatal {
+				require.True(t, c.hasFatal.Load())
+				assert.ErrorIs(t, c.getFatalError(), ErrTruncateWhileSpilling)
+				assert.Empty(t, fw.truncates, "the table is not truncated")
+				assert.False(t, acked.Load(), "the TRUNCATE is not acknowledged")
+				return
+			}
+			assert.False(t, c.hasFatal.Load())
+			assert.Equal(t, [][2]string{{"analytics", "users"}}, fw.truncates)
+			assert.True(t, acked.Load())
+		})
+	}
+}
+
+// A circuit that opens while the TRUNCATE itself retries is the same case.
+func TestConnectorListener_TruncateCutShortByTheCircuitIsFatal(t *testing.T) {
+	c, fw := newTestConnector(t, config.ClickHouseConfig{TruncatePolicy: config.TruncatePolicyTruncateTable})
+	c.spillIdle = func(context.Context) (bool, error) { return true, nil }
+	fw.truncateErr = map[string]error{"analytics.users": fmt.Errorf("%w: %w", writer.ErrCircuitOpen, io.EOF)}
+
+	rel := &format.Relation{OID: 10, Namespace: "public", Name: "users", Columns: []tuple.RelationColumn{{Name: "id", Flags: 1}}}
+	c.listener(&replication.ListenerContext{Context: context.Background(), Message: rel, Ack: func() error { return nil }})
+	c.listener(&replication.ListenerContext{
+		Context: context.Background(),
+		Message: &format.Truncate{Relations: []*format.Relation{rel}},
+		Ack:     func() error { return nil },
+	})
+	require.True(t, c.hasFatal.Load())
+	assert.ErrorIs(t, c.getFatalError(), ErrTruncateWhileSpilling)
 }
