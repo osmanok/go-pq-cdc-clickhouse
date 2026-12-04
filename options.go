@@ -5,6 +5,7 @@ import (
 	"github.com/osmanok/go-pq-cdc-clickhouse/clickhouse"
 	"github.com/osmanok/go-pq-cdc-clickhouse/clickhouse/batch"
 	"github.com/osmanok/go-pq-cdc-clickhouse/metric"
+	"github.com/osmanok/go-pq-cdc-clickhouse/spill"
 )
 
 type options struct {
@@ -13,6 +14,17 @@ type options struct {
 	client          clickhouse.Client
 	errorHandler    batch.ErrorHandler
 	metrics         *metric.Metrics
+	spillQueue      spill.Queue
+}
+
+// WithSpillQueue sets the queue that holds batches while ClickHouse is
+// unreachable. It is required when clickhouse.spill.enabled is true, and
+// refused when it is false. Spill is library-only: the CLI cannot set it.
+// For SQS, build the queue with the separate github.com/osmanok/go-pq-cdc-clickhouse/spill/sqs module.
+func WithSpillQueue(q spill.Queue) Option {
+	return func(o *options) {
+		o.spillQueue = q
+	}
 }
 
 // Option configures optional dependencies and hooks on a Connector.

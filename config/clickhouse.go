@@ -134,6 +134,7 @@ type ClickHouseConfig struct {
 	Batch           BatchConfig                `json:"batch" yaml:"batch"`
 	Retry           RetryConfig                `json:"retry" yaml:"retry"`
 	DLQ             DLQConfig                  `json:"dlq" yaml:"dlq"`
+	Spill           SpillConfig                `json:"spill" yaml:"spill"`
 	TableMapping    map[string]TableRuleConfig `json:"tableMapping" yaml:"tableMapping"`
 }
 
@@ -194,6 +195,7 @@ func (c *ClickHouseConfig) SetDefault() {
 	c.MetadataColumns.SetDefault()
 	c.Batch.SetDefault()
 	c.Retry.SetDefault()
+	c.Spill.SetDefault()
 
 	if c.DLQ.Enabled && c.DLQ.Database == "" {
 		c.DLQ.Database = c.Database
@@ -296,7 +298,7 @@ func (c *ClickHouseConfig) Validate() error {
 		err = errors.Join(err, errors.New("clickhouse.dlq.enabled must be true when clickhouse.retry.onPermanentError is 'dlq'"))
 	}
 
-	err = errors.Join(err, c.Batch.Validate(), c.Retry.Validate())
+	err = errors.Join(err, c.Batch.Validate(), c.Retry.Validate(), c.validateSpill())
 	for key, rule := range c.TableMapping {
 		if tErr := rule.Validate(key); tErr != nil {
 			err = errors.Join(err, tErr)

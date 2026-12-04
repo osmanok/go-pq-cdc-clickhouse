@@ -20,6 +20,7 @@ import (
 	"github.com/osmanok/go-pq-cdc-clickhouse/clickhouse/writer"
 	"github.com/osmanok/go-pq-cdc-clickhouse/config"
 	"github.com/osmanok/go-pq-cdc-clickhouse/metric"
+	"github.com/osmanok/go-pq-cdc-clickhouse/spill"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -64,6 +65,28 @@ type connector struct {
 	closeOnce        sync.Once
 }
 
+var (
+	// ErrSpillQueueRequired is returned when clickhouse.spill.enabled is true
+	// and no queue was passed with WithSpillQueue.
+	ErrSpillQueueRequired = errors.New("clickhouse.spill.enabled requires a queue passed with WithSpillQueue; spill is library-only and not supported by the CLI")
+	// ErrSpillNotEnabled is returned when a queue was passed with
+	// WithSpillQueue but clickhouse.spill.enabled is false.
+	ErrSpillNotEnabled = errors.New("a spill queue was passed with WithSpillQueue but clickhouse.spill.enabled is false")
+)
+
+// checkSpillOption refuses a spill configuration and queue option that
+// disagree, so spill is never silently on or silently off.
+func checkSpillOption(cfg config.SpillConfig, q spill.Queue) error {
+	switch {
+	case cfg.Enabled && q == nil:
+		return ErrSpillQueueRequired
+	case !cfg.Enabled && q != nil:
+		return ErrSpillNotEnabled
+	default:
+		return nil
+	}
+}
+
 // NewConnectorWithConfigFile reads a YAML or JSON configuration file and creates a Connector.
 func NewConnectorWithConfigFile(ctx context.Context, path string, mapper chcdc.Mapper, opts ...Option) (Connector, error) {
 	cfg, err := config.ReadConfigFile(path)
@@ -86,6 +109,9 @@ func NewConnector(ctx context.Context, cfg config.Config, mapper chcdc.Mapper, o
 		if fn != nil {
 			fn(&opt)
 		}
+	}
+	if err := checkSpillOption(cfg.ClickHouse.Spill, opt.spillQueue); err != nil {
+		return nil, err
 	}
 
 	log := opt.logger
